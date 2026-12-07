@@ -338,10 +338,10 @@ except Exception:
     fi
 
     # --- 2. SCAN DE SERVICE ACCOUNTS ---
-    SA_RESULTS=$(python3 -c "
-import subprocess, json
+    SA_RESULTS=$(python3 - "$PID" << 'EOF'
+import sys, subprocess, json
 
-pid = '$PID'
+pid = sys.argv[1]
 primitive_roles = {'roles/owner', 'roles/editor'}
 
 iam_out = subprocess.run(['gcloud', 'projects', 'get-iam-policy', pid, '--format=json', '--quiet'], capture_output=True, text=True)
@@ -361,6 +361,10 @@ local_sas = json.loads(sa_out.stdout) if sa_out.returncode == 0 else []
 sa_findings = []
 
 for sa in local_sas:
+    # Desconsidera Service Accounts com status Disabled (Desativadas)
+    if sa.get('disabled', False):
+        continue
+
     email = sa.get('email')
     roles = sa_roles.get(email, set())
     has_primitive = any(r in primitive_roles for r in roles)
@@ -369,13 +373,14 @@ for sa in local_sas:
     user_keys = json.loads(keys_out.stdout) if keys_out.returncode == 0 else []
     key_count = len(user_keys)
     
+    prim_str = ', '.join(sorted(roles & primitive_roles))
     if has_primitive and key_count > 0:
         risco = '1-CRITICO'
-        motivo = f'Role Primitiva ({', '.join(sorted(roles & primitive_roles))}) + {key_count} Chave(s) JSON'
+        motivo = f'Role Primitiva ({prim_str}) + {key_count} Chave(s) JSON'
         sa_findings.append((risco, motivo, email))
     elif has_primitive and key_count == 0:
         risco = '2-ALTO'
-        motivo = f'Role Primitiva ({', '.join(sorted(roles & primitive_roles))}) sem Chave JSON'
+        motivo = f'Role Primitiva ({prim_str}) sem Chave JSON'
         sa_findings.append((risco, motivo, email))
     elif key_count > 0:
         risco = '3-MEDIO'
@@ -384,14 +389,32 @@ for sa in local_sas:
 
 for email, roles in sa_roles.items():
     if not any(s.get('email') == email for s in local_sas):
+        # Desconsidera Service Agents internos gerenciados pelo Google (Google APIs, Cloud Build, etc.)
+        if (email.endswith('@cloudservices.gserviceaccount.com') or
+            email.endswith('@cloudbuild.gserviceaccount.com') or
+            (email.startswith('service-') and '.iam.gserviceaccount.com' in email)):
+            continue
+
+        # Verifica se a Service Account externa esta desativada
+        sa_desc = subprocess.run(['gcloud', 'iam', 'service-accounts', 'describe', email, '--format=json', '--quiet'], capture_output=True, text=True)
+        if sa_desc.returncode == 0:
+            try:
+                sa_data = json.loads(sa_desc.stdout)
+                if sa_data.get('disabled', False):
+                    continue
+            except Exception:
+                pass
+
         if any(r in primitive_roles for r in roles):
+            prim_str = ', '.join(sorted(roles & primitive_roles))
             risco = '2-ALTO'
-            motivo = f'Role Primitiva ({', '.join(sorted(roles & primitive_roles))}) [Conta Externa]'
+            motivo = f'Role Primitiva ({prim_str}) [Conta Externa]'
             sa_findings.append((risco, motivo, email))
 
 for f in sa_findings:
     print(f'{f[0]}|{f[1]}|{f[2]}')
-" 2>/dev/null)
+EOF
+)
 
     # --- 3. REGISTRO DOS ACHADOS ---
     if [ -n "$API_RESULTS" ] || [ -n "$SA_RESULTS" ]; then
